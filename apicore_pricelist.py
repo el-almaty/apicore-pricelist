@@ -38,7 +38,7 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from openpyxl import load_workbook
-from openpyxl.styles import Font, PatternFill
+from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.table import Table, TableStyleInfo
 from openpyxl.formatting.rule import CellIsRule
@@ -145,7 +145,8 @@ def fetch_all_pages(version, method, body, items_key):
 
 def fetch_distributor_df(distributor_id, run_started_at):
     """Собирает полный прайс-лист (категории + товары + цены + остатки)
-    для одного дистрибьютора и возвращает готовый DataFrame."""
+    для одного дистрибьютора. Возвращает (DataFrame, stats), где stats -- словарь
+    с итогами для листа "Сводка" (число SKU, брендов, сумма стока и т.д.)."""
     body = {"distributor_id": distributor_id, "catalog_code": CATALOG_CODE}
 
     print("  Получаю список категорий...")
@@ -231,6 +232,29 @@ def fetch_distributor_df(distributor_id, run_started_at):
     sort_cols = cat_col_names + ["Наименование"]
     df = df.sort_values(by=sort_cols, key=lambda col: col.str.lower())
 
+    # --- итоги по дистрибьютору для листа "Сводка" ---
+    # считаем здесь, пока колонки ещё не удалены и доступны полные цепочки
+    # категорий (в самих листах колонок категорий максимум 3, а в сводке нужно до 4 уровней)
+    prices_num = pd.to_numeric(df["Цена, KZT"], errors="coerce")
+    qty_num = pd.to_numeric(df["Наличие, шт"], errors="coerce").fillna(0)
+    has_vendor = df["Производитель"] != "-"
+    brands = df.loc[has_vendor, "Производитель"].str.strip().str.lower().nunique() if has_vendor.any() else None
+    # только товары с реальной категорией ("Без категории" в подсчёт групп не входит)
+    real_chains = [
+        chains_by_pid[p["id"]] for p in products
+        if p.get("category_id", 0) in categories_by_id and p.get("category_id", 0) != 0
+    ]
+    stats = {
+        "sku": len(df),
+        "in_stock": int((qty_num > 0).sum()),
+        "brands": brands,
+        "stock_value": float((prices_num.fillna(0) * qty_num.clip(lower=0)).sum()),
+        # число РАЗЛИЧНЫХ категорий на каждом уровне (по полному пути, чтобы
+        # одинаковые названия под разными родителями не склеивались)
+        "cat_levels": [len({tuple(c[:lvl]) for c in real_chains if len(c) >= lvl}) for lvl in range(1, 5)],
+        "no_price": int((prices_num.isna() | (prices_num <= 0)).sum()),
+    }
+
     # если у ЭТОГО дистрибьютора производитель не указан вообще ни у одного
     # товара -- колонка только мешает (только прочерки), убираем её
     if (df["Производитель"] == "-").all():
@@ -241,7 +265,7 @@ def fetch_distributor_df(distributor_id, run_started_at):
         if (df[col].astype(str).str.strip() == "").all():
             df = df.drop(columns=[col])
 
-    return df
+    return df, stats
 
 
 def sanitize_sheet_name(name):
@@ -307,14 +331,16 @@ def build_summary_sheet(wb, distributors_and_sheets, run_started_dt):
     красный -- сутки и более назад (вероятно, автообновление сломалось)"""
     ws = wb.create_sheet("Сводка", 0)
 
-    ws["A1"] = "Дистрибьютор"
-    ws["B1"] = "Данные получены"
-    ws["C1"] = "Обновлено, часов назад"
-    for cell in ws[1]:
-        cell.font = Font(bold=True)
+    headers = [
+        "Дистрибьютор", "Данные получены", "Обновлено, часов назад",
+        "SKU", "В наличии", "Бренды", "~Сток",
+        "Кат1", "Кат2", "Кат3", "Кат4", "Без цены",
+    ]
+    for col_idx, header in enumerate(headers, start=1):
+        ws.cell(row=1, column=col_idx, value=header).font = Font(bold=True)
 
     row = 2
-    for name, sheet_name in distributors_and_sheets:
+    for name, sheet_name, stats in distributors_and_sheets:
         ws.cell(row=row, column=1, value=name)
         cell_b = ws.cell(row=row, column=2, value=run_started_dt.replace(tzinfo=None))
         cell_b.number_format = "dd.mm.yyyy hh:mm:ss"
@@ -323,6 +349,19 @@ def build_summary_sheet(wb, distributors_and_sheets, run_started_dt):
         # кликабельная ссылка на лист этого дистрибьютора
         ws.cell(row=row, column=1).hyperlink = f"#'{sheet_name}'!A1"
         ws.cell(row=row, column=1).font = Font(color="0563C1", underline="single")
+
+        # итоги по дистрибьютору (статические значения, посчитаны при сборке файла);
+        # "-" там, где данных нет (нет колонки производителя / такого уровня категорий)
+        if stats:
+            values = (
+                [stats["sku"], stats["in_stock"], stats["brands"] or "-", round(stats["stock_value"])]
+                + [n or "-" for n in stats["cat_levels"]]
+                + [stats["no_price"]]
+            )
+            for offset, value in enumerate(values):
+                cell = ws.cell(row=row, column=4 + offset, value=value)
+                cell.number_format = "#,##0"
+                cell.alignment = Alignment(horizontal="right")
         row += 1
 
     last_row = row - 1
@@ -340,9 +379,9 @@ def build_summary_sheet(wb, distributors_and_sheets, run_started_dt):
         ws.conditional_formatting.add(rng, rule_yellow)
         ws.conditional_formatting.add(rng, rule_green)
 
-    ws.column_dimensions["A"].width = 32
-    ws.column_dimensions["B"].width = 22
-    ws.column_dimensions["C"].width = 24
+    widths = [32, 22, 24, 9, 11, 9, 18, 7, 7, 7, 7, 11]
+    for col_idx, width in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(col_idx)].width = width
     ws.freeze_panes = "A2"
 
 
@@ -422,7 +461,8 @@ def upload_to_bitrix_disk(local_file_path, folder_id, filename):
     return step2_result["result"]
 
 
-def build_excel_file(out_file, distributor_entries, dfs_by_id, run_started_dt, include_summary, exclude_columns=None):
+def build_excel_file(out_file, distributor_entries, dfs_by_id, run_started_dt, include_summary,
+                     exclude_columns=None, stats_by_id=None):
     """Собирает один Excel-файл из уже полученных данных.
     distributor_entries -- список (id, name) в нужном порядке для этого файла.
     dfs_by_id -- общий кэш {distributor_id: df} для ВСЕХ когда-либо запрошенных дистрибьюторов.
@@ -445,7 +485,7 @@ def build_excel_file(out_file, distributor_entries, dfs_by_id, run_started_dt, i
             sheet_name = base_name[: 31 - len(suffix)] + suffix
             i += 1
         dfs_by_sheet[sheet_name] = df
-        succeeded_names.append((name, sheet_name))
+        succeeded_names.append((name, sheet_name, (stats_by_id or {}).get(dist_id)))
 
     if not dfs_by_sheet:
         print(f"  Пропускаю {out_file}: нет ни одного успешно обработанного дистрибьютора для этого файла.")
@@ -478,12 +518,15 @@ def main():
         combined_by_id.setdefault(d["id"], d)
 
     dfs_by_id = {}
+    stats_by_id = {}
     failed = []
     for d in combined_by_id.values():
         print(f"=== Дистрибьютор: {d['name']} ({d['id']}) ===")
         try:
-            dfs_by_id[d["id"]] = fetch_distributor_df(d["id"], run_started_at)
-            print(f"  готово: {len(dfs_by_id[d['id']])} строк")
+            df, stats = fetch_distributor_df(d["id"], run_started_at)
+            dfs_by_id[d["id"]] = df
+            stats_by_id[d["id"]] = stats
+            print(f"  готово: {len(df)} строк")
         except Exception as e:
             print(f"  ОШИБКА при обработке {d['name']} ({d['id']}): {e}")
             failed.append(d["name"])
@@ -494,7 +537,8 @@ def main():
     print("--- Файл для закупщиков (полный) ---")
     buyers_entries = [(d["id"], d["name"]) for d in DISTRIBUTORS]
     buyers_sheets = build_excel_file(
-        "pricelist_buyers.xlsx", buyers_entries, dfs_by_id, run_started_dt, include_summary=True
+        "pricelist_buyers.xlsx", buyers_entries, dfs_by_id, run_started_dt,
+        include_summary=True, stats_by_id=stats_by_id
     )
     if buyers_sheets:
         upload_to_bitrix_disk("pricelist_buyers.xlsx", BITRIX_FOLDER_ID_BUYERS, "Прайс-лист.xlsx")
