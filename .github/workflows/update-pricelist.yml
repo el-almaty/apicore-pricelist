@@ -3,6 +3,12 @@ name: Update apicore price list
 on:
   workflow_dispatch: {}
 
+# запуски идут строго по очереди: база истории скачивается и выгружается целиком,
+# два одновременных запуска затёрли бы изменения друг друга
+concurrency:
+  group: pricelist-update
+  cancel-in-progress: false
+
 jobs:
   update:
     runs-on: ubuntu-latest
@@ -27,4 +33,6 @@ jobs:
           BITRIX_WEBHOOK: ${{ secrets.BITRIX_WEBHOOK }}
           BITRIX_FOLDER_ID_BUYERS: ${{ secrets.BITRIX_FOLDER_ID_BUYERS }}
           BITRIX_FOLDER_ID_MANAGERS: ${{ secrets.BITRIX_FOLDER_ID_MANAGERS }}
+          HISTORY_GH_TOKEN: ${{ secrets.HISTORY_GH_TOKEN }}
+          HISTORY_REPO: ${{ secrets.HISTORY_REPO }}
         run: python apicore_pricelist.py
