@@ -554,8 +554,25 @@ def main():
             "pricelist_managers.xlsx", BITRIX_FOLDER_ID_MANAGERS, "Прайс-лист (для отдела продаж).xlsx"
         )
 
+    # --- история цен (SQLite в приватном репозитории) ---
+    # Отдельный блок после загрузки Excel в Bitrix24: любой сбой истории
+    # не должен ломать выпуск прайс-листов.
+    print("--- История ---")
+    history_failed = False
+    try:
+        import history
+        history.update_history(
+            dfs_by_id,
+            {d["id"]: d["name"] for d in combined_by_id.values()},
+            run_started_dt.strftime("%Y-%m-%d %H:%M:%S"),
+        )
+    except Exception as e:
+        history_failed = True
+        print(f"ВНИМАНИЕ: история не обновлена: {e}")
+
     if failed:
         print(f"ВНИМАНИЕ: не удалось обработать {len(failed)} дистрибьютор(ов): {', '.join(failed)}")
+    if failed or history_failed:
         raise SystemExit(1)  # файлы всё равно загружены (что успело собраться), но запуск помечается проблемным
 
 
