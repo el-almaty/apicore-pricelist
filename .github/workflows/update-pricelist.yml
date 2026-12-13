@@ -35,4 +35,6 @@ jobs:
           BITRIX_FOLDER_ID_MANAGERS: ${{ secrets.BITRIX_FOLDER_ID_MANAGERS }}
           HISTORY_GH_TOKEN: ${{ secrets.HISTORY_GH_TOKEN }}
           HISTORY_REPO: ${{ secrets.HISTORY_REPO }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python apicore_pricelist.py
