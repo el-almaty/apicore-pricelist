@@ -29,6 +29,7 @@ import os
 import re
 import sqlite3
 import time
+from datetime import datetime, timedelta
 
 import requests
 
@@ -258,16 +259,20 @@ def apply_distributor(conn, dist_id, df, ts):
 
 
 # ---------- точка входа для основного скрипта ----------
-def update_history(dfs_by_id, names_by_id, ts, local_path=None):
-    """Обновляет базу данными текущей загрузки.
+LOCAL_DB = "history.sqlite"
+
+
+def sync_in(dfs_by_id, names_by_id, ts, local_path=None):
+    """Скачивает базу, применяет текущую загрузку. Возвращает путь к локальной базе
+    (или None, если история не настроена). Выгрузка обратно -- отдельно, publish_db(),
+    чтобы между ними успели отправиться уведомления и помечены как отправленные.
     dfs_by_id -- только успешно загруженные в этом запуске дистрибьюторы
     (остальных не трогаем: сбой загрузки не считается пропажей товаров).
     local_path -- для тестов: работать с локальным файлом, без GitHub."""
     repo = os.environ.get("HISTORY_REPO")
     token = os.environ.get("HISTORY_GH_TOKEN")
-    remote = local_path is None
-    path = local_path or "history.sqlite"
-    if remote:
+    path = local_path or LOCAL_DB
+    if local_path is None:
         if not (repo and token):
             print("  История: HISTORY_REPO / HISTORY_GH_TOKEN не заданы -- шаг пропущен.")
             return None
@@ -278,14 +283,12 @@ def update_history(dfs_by_id, names_by_id, ts, local_path=None):
 
     conn = sqlite3.connect(path)
     conn.executescript(SCHEMA)
-    summary = {}
     try:
         for dist_id, df in dfs_by_id.items():
             name = names_by_id.get(dist_id, dist_id)
             try:
                 with conn:  # транзакция на дистрибьютора: при ошибке откатывается целиком
                     res = apply_distributor(conn, dist_id, df, ts)
-                summary[dist_id] = res
                 print(f"  История [{name}]: {res['status']}, позиций {res['items']}, "
                       f"новых {res['new']}, цен изменено {res['price']}, "
                       f"пропало {res['gone']}, вернулось {res['back']}")
@@ -296,16 +299,181 @@ def update_history(dfs_by_id, names_by_id, ts, local_path=None):
                 print(f"  История [{name}]: ОШИБКА {e}")
     finally:
         conn.close()
+    return path
 
-    if remote:
-        for attempt in range(1, 4):
-            try:
-                upload_db(path, repo, token)
-                print("  История: база выгружена в приватный репозиторий")
-                break
-            except Exception as e:
-                print(f"  История: выгрузка не удалась ({attempt}/3): {e}")
-                time.sleep(attempt * 5)
+
+def publish_db(path):
+    """Выгружает базу в приватный репозиторий (3 попытки)."""
+    repo, token = os.environ["HISTORY_REPO"], os.environ["HISTORY_GH_TOKEN"]
+    for attempt in range(1, 4):
+        try:
+            upload_db(path, repo, token)
+            print("  История: база выгружена в приватный репозиторий")
+            return
+        except Exception as e:
+            print(f"  История: выгрузка не удалась ({attempt}/3): {e}")
+            time.sleep(attempt * 5)
+    raise RuntimeError("Не удалось выгрузить базу истории")
+
+
+# ---------- лист "Изменения" и сводка в Telegram ----------
+KIND_RU = {"new": "Новая позиция", "price": "Изменение цены", "gone": "Пропала", "back": "Вернулась"}
+
+
+def recent_changes(path, names_by_id, ts, days=7):
+    """События за последние days дней -- таблица для листа "Изменения"."""
+    import pandas as pd
+    since = (datetime.strptime(ts, "%Y-%m-%d %H:%M:%S") - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    conn = sqlite3.connect(path)
+    try:
+        df = pd.read_sql_query(
+            "SELECT e.ts, e.dist_id, e.kind, p.vendor, p.part, p.name, e.old_price, e.new_price "
+            "FROM events e LEFT JOIN products p ON p.dist_id=e.dist_id AND p.pid=e.pid "
+            "WHERE e.ts >= ? ORDER BY e.ts DESC, e.dist_id, p.name", conn, params=(since,))
+    finally:
+        conn.close()
+    out = pd.DataFrame({
+        "Дата": pd.to_datetime(df["ts"]),
+        "Дистрибьютор": df["dist_id"].map(lambda d: names_by_id.get(d, d)),
+        "Событие": df["kind"].map(KIND_RU),
+        "Производитель": df["vendor"].fillna("").replace("-", ""),
+        "Артикул": df["part"].fillna(""),
+        "Наименование": df["name"].fillna(""),
+        "Было, KZT": df["old_price"],
+        "Стало, KZT": df["new_price"],
+    })
+    out["Изменение, %"] = ((df["new_price"] / df["old_price"] - 1) * 100).round(1)
+    return out
+
+
+def _fmt_money(x):
+    return f"{x:,.0f}".replace(",", " ")
+
+
+def _telegram_send(token, chat_id, text):
+    """Отправляет текст, разбивая на сообщения до 4000 символов по границам строк."""
+    chunks, cur = [], ""
+    for line in text.split("\n"):
+        if len(cur) + len(line) + 1 > 4000:
+            chunks.append(cur)
+            cur = ""
+        cur += line + "\n"
+    if cur.strip():
+        chunks.append(cur)
+    for chunk in chunks:
+        r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                          json={"chat_id": chat_id, "text": chunk, "disable_web_page_preview": True},
+                          timeout=30)
+        r.raise_for_status()
+        time.sleep(1)
+
+
+def build_digest_text(conn, names_by_id, ts, threshold_pct):
+    """Собирает текст сводки по неотправленным событиям. None, если событий нет."""
+    rows = conn.execute(
+        "SELECT e.id, e.ts, e.dist_id, e.kind, e.old_price, e.new_price, p.name, p.part "
+        "FROM events e LEFT JOIN products p ON p.dist_id=e.dist_id AND p.pid=e.pid "
+        "WHERE e.sent=0 ORDER BY e.id").fetchall()
+    suspicious = conn.execute(
+        "SELECT DISTINCT dist_id FROM runs WHERE status='suspicious' AND ts >= ?",
+        ((datetime.strptime(ts, "%Y-%m-%d %H:%M:%S") - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S"),)
+    ).fetchall()
+    if not rows and not suspicious:
+        return None, []
+    nm = lambda d: names_by_id.get(d, d)
+    short = lambda s, n=60: (s or "")[:n] + ("…" if s and len(s) > n else "")
+
+    big, small = [], 0
+    new_by, gone_by, back_by = {}, {}, {}
+    new_examples = []
+    for _id, _ts, d, kind, old, new, name, part in rows:
+        if kind == "price" and old and new:
+            pct = (new / old - 1) * 100
+            if abs(pct) >= threshold_pct:
+                big.append((pct, d, name, part, old, new))
+            else:
+                small += 1
+        elif kind == "new":
+            new_by[d] = new_by.get(d, 0) + 1
+            if len(new_examples) < 15:
+                new_examples.append((d, name, part, new))
+        elif kind == "gone":
+            gone_by[d] = gone_by.get(d, 0) + 1
+        elif kind == "back":
+            back_by[d] = back_by.get(d, 0) + 1
+
+    first_ts = rows[0][1] if rows else ts
+    lines = [f"📊 Сводка изменений: {first_ts[:16]} → {ts[:16]}", ""]
+    down = sum(1 for b in big if b[0] < 0)
+    lines.append(f"Цены ≥{threshold_pct:g}%: {len(big)} (↓{down}, ↑{len(big) - down}); "
+                 f"остальные изменения цен: {small}")
+    lines.append(f"Новых позиций: {sum(new_by.values())}; пропало: {sum(gone_by.values())}; "
+                 f"вернулось: {sum(back_by.values())}")
+    if suspicious:
+        lines.append("⚠️ Резкое падение числа позиций за сутки (проверьте): "
+                     + ", ".join(nm(d) for (d,) in suspicious))
+
+    if big:
+        big.sort(key=lambda b: -abs(b[0]))
+        lines += ["", f"Крупные изменения цен (топ {min(len(big), 25)} из {len(big)}):"]
+        for pct, d, name, part, old, new in big[:25]:
+            arrow = "↓" if pct < 0 else "↑"
+            lines.append(f"{arrow}{abs(pct):.0f}% {nm(d)} | {short(part, 20)} | {short(name)} | "
+                         f"{_fmt_money(old)} → {_fmt_money(new)}")
+    if new_by:
+        lines += ["", "Новые позиции по дистрибьюторам: "
+                  + ", ".join(f"{nm(d)} {n}" for d, n in sorted(new_by.items(), key=lambda x: -x[1]))]
+        lines.append(f"Примеры (первые {len(new_examples)}):")
+        for d, name, part, price in new_examples:
+            lines.append(f"• {nm(d)} | {short(part, 20)} | {short(name)}"
+                         + (f" | {_fmt_money(price)}" if price else ""))
+    if gone_by:
+        lines += ["", "Пропали: " + ", ".join(f"{nm(d)} {n}" for d, n in sorted(gone_by.items()))]
+    if back_by:
+        lines += ["Вернулись: " + ", ".join(f"{nm(d)} {n}" for d, n in sorted(back_by.items()))]
+    lines += ["", "Полный список за 7 дней -- лист «Изменения» в файле закупщиков."]
+    return "\n".join(lines), [r[0] for r in rows]
+
+
+def send_digest(path, names_by_id, ts):
+    """Раз в сутки (после DIGEST_HOUR по Алматы, по умолчанию 9) отправляет в Telegram сводку
+    по ещё не отправленным событиям и помечает их отправленными.
+    Нужны TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID. Порог цены -- PRICE_ALERT_PCT (по умолчанию 10).
+    Возвращает True, если база изменилась (нужно выгрузить её заново)."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+    if not (token and chat_id):
+        print("  Telegram: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID не заданы -- сводка пропущена.")
+        return False
+    digest_hour = int(os.environ.get("DIGEST_HOUR", "9"))
+    threshold = float(os.environ.get("PRICE_ALERT_PCT", "10"))
+    today, hour = ts[:10], int(ts[11:13])
+
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+        row = conn.execute("SELECT value FROM meta WHERE key='digest_date'").fetchone()
+        if hour < digest_hour or (row and row[0] == today):
+            print(f"  Telegram: сводка не требуется (отправляется раз в сутки после {digest_hour}:00)")
+            return False
+        text, ids = build_digest_text(conn, names_by_id, ts, threshold)
+        if text:
+            _telegram_send(token, chat_id, text)  # при ошибке исключение: события останутся неотправленными
+            print(f"  Telegram: сводка отправлена ({len(ids)} событий)")
         else:
-            raise RuntimeError("Не удалось выгрузить базу истории")
-    return summary
+            print("  Telegram: новых событий нет, сводка не отправлялась")
+        with conn:
+            if ids:
+                conn.executemany("UPDATE events SET sent=1 WHERE id=?", [(i,) for i in ids])
+            conn.execute("INSERT OR REPLACE INTO meta VALUES ('digest_date', ?)", (today,))
+        return True
+    finally:
+        conn.close()
+
+
+def update_history(dfs_by_id, names_by_id, ts, local_path=None):
+    """Совместимая обёртка: sync_in + publish_db (без сводки). Для тестов и ручных запусков."""
+    path = sync_in(dfs_by_id, names_by_id, ts, local_path)
+    if path and local_path is None:
+        publish_db(path)
+    return path
