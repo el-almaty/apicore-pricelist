@@ -461,8 +461,38 @@ def upload_to_bitrix_disk(local_file_path, folder_id, filename):
     return step2_result["result"]
 
 
+def build_changes_sheet(wb, changes_df, position):
+    """Лист 'Изменения': события из базы истории за последние дни (новые позиции,
+    изменения цен, пропажи). Данные -- готовые значения; лист обновляется при каждом запуске."""
+    ws = wb.create_sheet("Изменения", position)
+    headers = list(changes_df.columns)
+    for c, h in enumerate(headers, start=1):
+        ws.cell(row=1, column=c, value=h).font = Font(bold=True)
+    for r, rec in enumerate(changes_df.itertuples(index=False), start=2):
+        for c, v in enumerate(rec, start=1):
+            if v is None or (isinstance(v, float) and v != v) or v is pd.NaT:
+                continue
+            if hasattr(v, "to_pydatetime"):
+                v = v.to_pydatetime()
+            ws.cell(row=r, column=c, value=clean_str(v) if isinstance(v, str) else v)
+    n_rows = len(changes_df) + 1
+    fmt = {"Дата": "dd.mm.yyyy hh:mm", "Было, KZT": "#,##0", "Стало, KZT": "#,##0", "Изменение, %": "0.0"}
+    for c, h in enumerate(headers, start=1):
+        letter = get_column_letter(c)
+        if h in fmt:
+            for r in range(2, n_rows + 1):
+                ws.cell(row=r, column=c).number_format = fmt[h]
+        longest = max([len(str(h))] + [len(str(ws.cell(row=r, column=c).value or "")) for r in range(2, min(n_rows, 300) + 1)])
+        ws.column_dimensions[letter].width = min(longest + 2, 60)
+    if n_rows >= 2:  # Excel-таблица (фильтры) только если есть хотя бы одна строка данных
+        table = Table(displayName="T_Changes", ref=f"A1:{get_column_letter(len(headers))}{n_rows}")
+        table.tableStyleInfo = TableStyleInfo(name="TableStyleMedium9", showRowStripes=True)
+        ws.add_table(table)
+    ws.freeze_panes = "A2"
+
+
 def build_excel_file(out_file, distributor_entries, dfs_by_id, run_started_dt, include_summary,
-                     exclude_columns=None, stats_by_id=None):
+                     exclude_columns=None, stats_by_id=None, changes_df=None):
     """Собирает один Excel-файл из уже полученных данных.
     distributor_entries -- список (id, name) в нужном порядке для этого файла.
     dfs_by_id -- общий кэш {distributor_id: df} для ВСЕХ когда-либо запрошенных дистрибьюторов.
@@ -500,6 +530,8 @@ def build_excel_file(out_file, distributor_entries, dfs_by_id, run_started_dt, i
         format_worksheet(wb[sheet_name], df)
     if include_summary:
         build_summary_sheet(wb, succeeded_names, run_started_dt)
+    if changes_df is not None:
+        build_changes_sheet(wb, changes_df, position=1 if include_summary else 0)
     wb.save(out_file)
 
     total_rows = sum(len(df) for df in dfs_by_sheet.values())
@@ -534,11 +566,28 @@ def main():
     if not dfs_by_id:
         raise RuntimeError("Ни один дистрибьютор не обработан успешно -- файлы не созданы.")
 
+    # --- история цен (SQLite в приватном репозитории) ---
+    # Любой сбой истории не должен ломать выпуск прайс-листов: ловим всё здесь.
+    print("--- История ---")
+    history_failed = False
+    history_path = None
+    changes_df = None
+    names_by_id = {d["id"]: d["name"] for d in combined_by_id.values()}
+    history_ts = run_started_dt.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        import history
+        history_path = history.sync_in(dfs_by_id, names_by_id, history_ts)
+        if history_path:
+            changes_df = history.recent_changes(history_path, names_by_id, history_ts, days=7)
+    except Exception as e:
+        history_failed = True
+        print(f"ВНИМАНИЕ: история не обновлена: {e}")
+
     print("--- Файл для закупщиков (полный) ---")
     buyers_entries = [(d["id"], d["name"]) for d in DISTRIBUTORS]
     buyers_sheets = build_excel_file(
         "pricelist_buyers.xlsx", buyers_entries, dfs_by_id, run_started_dt,
-        include_summary=True, stats_by_id=stats_by_id
+        include_summary=True, stats_by_id=stats_by_id, changes_df=changes_df
     )
     if buyers_sheets:
         upload_to_bitrix_disk("pricelist_buyers.xlsx", BITRIX_FOLDER_ID_BUYERS, "Прайс-лист.xlsx")
@@ -554,21 +603,17 @@ def main():
             "pricelist_managers.xlsx", BITRIX_FOLDER_ID_MANAGERS, "Прайс-лист (для отдела продаж).xlsx"
         )
 
-    # --- история цен (SQLite в приватном репозитории) ---
-    # Отдельный блок после загрузки Excel в Bitrix24: любой сбой истории
-    # не должен ломать выпуск прайс-листов.
-    print("--- История ---")
-    history_failed = False
-    try:
-        import history
-        history.update_history(
-            dfs_by_id,
-            {d["id"]: d["name"] for d in combined_by_id.values()},
-            run_started_dt.strftime("%Y-%m-%d %H:%M:%S"),
-        )
-    except Exception as e:
-        history_failed = True
-        print(f"ВНИМАНИЕ: история не обновлена: {e}")
+    # --- история: выгрузка базы обратно и сводка в Telegram ---
+    if history_path:
+        try:
+            history.send_digest(history_path, names_by_id, history_ts)  # помечает отправленные события в базе
+        except Exception as e:
+            print(f"ВНИМАНИЕ: сводка в Telegram не отправлена: {e}")
+        try:
+            history.publish_db(history_path)
+        except Exception as e:
+            history_failed = True
+            print(f"ВНИМАНИЕ: база истории не выгружена: {e}")
 
     if failed:
         print(f"ВНИМАНИЕ: не удалось обработать {len(failed)} дистрибьютор(ов): {', '.join(failed)}")
