@@ -476,7 +476,7 @@ def build_changes_sheet(wb, changes_df, position):
                 v = v.to_pydatetime()
             ws.cell(row=r, column=c, value=clean_str(v) if isinstance(v, str) else v)
     n_rows = len(changes_df) + 1
-    fmt = {"Дата": "dd.mm.yyyy hh:mm", "Было, KZT": "#,##0", "Стало, KZT": "#,##0", "Изменение, %": "0.0"}
+    fmt = {"Дата": "dd.mm.yyyy hh:mm", "Было, KZT": "#,##0", "Стало, KZT": "#,##0", "Изменение, %": "0.0%"}
     for c, h in enumerate(headers, start=1):
         letter = get_column_letter(c)
         if h in fmt:
