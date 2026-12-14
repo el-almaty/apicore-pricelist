@@ -15,8 +15,8 @@
 Правила:
   * Первая загрузка дистрибьютора "тихая": позиции записываются, событий new нет
     (иначе первый запуск породил бы ~20 тысяч "новинок").
-  * Позиция считается пропавшей (gone) только после MISSING_LIMIT подряд
-    успешных загрузок без неё.
+  * Позиция считается пропавшей (gone), если её нет в выгрузке GONE_HOURS часов
+    подряд (по умолчанию 24). Короткие "мигания" (alstyle) событий не порождают.
   * Если в загрузке позиций резко меньше обычного (падение больше DROP_ALARM),
     загрузка считается подозрительной: новые позиции и цены обновляются,
     но счётчики "пропала" не трогаются.
@@ -36,7 +36,7 @@ import requests
 RELEASE_TAG = "db"
 DB_ASSET = "history.sqlite"
 TMP_ASSET = "history_new.sqlite"
-MISSING_LIMIT = 3
+GONE_HOURS = float(os.environ.get("GONE_HOURS", "24"))
 DROP_ALARM = 0.30
 
 SCHEMA = """
@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS products (
     part TEXT, part_norm TEXT,
     barcode TEXT, barcode_norm TEXT,
     ntin TEXT, ntin_norm TEXT,
+    category TEXT,
     price REAL, qty INTEGER,
     first_seen TEXT, last_seen TEXT,
     missing_runs INTEGER NOT NULL DEFAULT 0,
@@ -171,15 +172,24 @@ def _txt(v):
     return str(v).strip()
 
 
+def category_path(r, cat_cols):
+    """Полный путь категории из колонок листа: 'Комплектующие > Видеокарты'.
+    Уровни глубже 3-го уже склеены через ' > ' в последней колонке -- путь получается полным."""
+    parts = [_txt(r.get(c)) for c in cat_cols]
+    return " > ".join(p for p in parts if p)
+
+
 def apply_distributor(conn, dist_id, df, ts):
     """Сравнивает загрузку df с базой и записывает изменения. Возвращает словарь счётчиков."""
     existing = {
-        pid: (price, active, missing)
-        for pid, price, active, missing in conn.execute(
-            "SELECT pid, price, active, missing_runs FROM products WHERE dist_id=?", (dist_id,))
+        pid: (price, active, missing, last_seen)
+        for pid, price, active, missing, last_seen in conn.execute(
+            "SELECT pid, price, active, missing_runs, last_seen FROM products WHERE dist_id=?", (dist_id,))
     }
     first_load = not existing
     prev_active = sum(1 for v in existing.values() if v[1])
+    cat_cols = [c for c in df.columns if str(c).startswith("Категория")]
+    now = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
 
     inserts, updates, events = [], [], []
     seen = set()
@@ -201,7 +211,7 @@ def apply_distributor(conn, dist_id, df, ts):
         except (TypeError, ValueError):
             qty = 0
         keys = (name, vendor, norm_vendor(vendor), part, norm_part(part),
-                barcode, norm_digits(barcode), ntin, norm_digits(ntin))
+                barcode, norm_digits(barcode), ntin, norm_digits(ntin), category_path(r, cat_cols))
 
         if pid not in existing:
             inserts.append((dist_id, pid, *keys, price, qty, ts, ts))
@@ -210,7 +220,7 @@ def apply_distributor(conn, dist_id, df, ts):
                 n_new += 1
             continue
 
-        old_price, active, _missing = existing[pid]
+        old_price, active, _missing, _last = existing[pid]
         if not active:
             events.append((ts, dist_id, pid, "back", old_price, price or old_price))
             n_back += 1
@@ -224,30 +234,32 @@ def apply_distributor(conn, dist_id, df, ts):
     suspicious = (not first_load and prev_active > 0
                   and n_now < prev_active * (1 - DROP_ALARM))
 
+    # Пропажа -- по ВРЕМЕНИ: позиции нет в выгрузке GONE_HOURS часов подряд.
+    # (у alstyle позиции массово мигают и возвращаются в течение нескольких часов)
     n_gone = 0
     gone_updates, miss_updates = [], []
     if not first_load and not suspicious:
-        for pid, (old_price, active, missing) in existing.items():
+        for pid, (old_price, active, missing, last_seen) in existing.items():
             if pid in seen or not active:
                 continue
-            missing += 1
-            if missing >= MISSING_LIMIT:
-                gone_updates.append((dist_id, pid))
+            hours_away = (now - datetime.strptime(last_seen, "%Y-%m-%d %H:%M:%S")).total_seconds() / 3600
+            if hours_away >= GONE_HOURS:
+                gone_updates.append((missing + 1, dist_id, pid))
                 events.append((ts, dist_id, pid, "gone", old_price, None))
                 n_gone += 1
             else:
-                miss_updates.append((missing, dist_id, pid))
+                miss_updates.append((missing + 1, dist_id, pid))
 
     conn.executemany(
         "INSERT INTO products (dist_id,pid,name,vendor,vendor_norm,part,part_norm,barcode,barcode_norm,"
-        "ntin,ntin_norm,price,qty,first_seen,last_seen) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", inserts)
+        "ntin,ntin_norm,category,price,qty,first_seen,last_seen) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        inserts)
     conn.executemany(
         "UPDATE products SET name=?,vendor=?,vendor_norm=?,part=?,part_norm=?,barcode=?,barcode_norm=?,"
-        "ntin=?,ntin_norm=?,price=?,qty=?,last_seen=?,missing_runs=0,active=1 WHERE dist_id=? AND pid=?",
-        updates)
+        "ntin=?,ntin_norm=?,category=?,price=?,qty=?,last_seen=?,missing_runs=0,active=1 "
+        "WHERE dist_id=? AND pid=?", updates)
     conn.executemany("UPDATE products SET missing_runs=? WHERE dist_id=? AND pid=?", miss_updates)
-    conn.executemany("UPDATE products SET active=0, missing_runs=? WHERE dist_id=? AND pid=?",
-                     [(MISSING_LIMIT, d, p) for d, p in gone_updates])
+    conn.executemany("UPDATE products SET active=0, missing_runs=? WHERE dist_id=? AND pid=?", gone_updates)
     conn.executemany(
         "INSERT INTO events (ts,dist_id,pid,kind,old_price,new_price) VALUES (?,?,?,?,?,?)", events)
 
@@ -256,6 +268,15 @@ def apply_distributor(conn, dist_id, df, ts):
                  (ts, dist_id, status, n_now, n_new, n_price, n_gone, n_back))
     return {"status": status, "items": n_now, "new": n_new, "price": n_price,
             "gone": n_gone, "back": n_back}
+
+
+def migrate(conn):
+    """Добавляет в старую базу колонки, появившиеся в новых версиях."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(products)")}
+    if "category" not in cols:
+        conn.execute("ALTER TABLE products ADD COLUMN category TEXT")
+    conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn.commit()
 
 
 # ---------- точка входа для основного скрипта ----------
@@ -283,6 +304,7 @@ def sync_in(dfs_by_id, names_by_id, ts, local_path=None):
 
     conn = sqlite3.connect(path)
     conn.executescript(SCHEMA)
+    migrate(conn)
     try:
         for dist_id, df in dfs_by_id.items():
             name = names_by_id.get(dist_id, dist_id)
@@ -320,14 +342,14 @@ def publish_db(path):
 KIND_RU = {"new": "Новая позиция", "price": "Изменение цены", "gone": "Пропала", "back": "Вернулась"}
 
 
-def recent_changes(path, names_by_id, ts, days=7):
+def recent_changes(path, names_by_id, ts, days=7, watch=None):
     """События за последние days дней -- таблица для листа "Изменения"."""
     import pandas as pd
     since = (datetime.strptime(ts, "%Y-%m-%d %H:%M:%S") - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
     conn = sqlite3.connect(path)
     try:
         df = pd.read_sql_query(
-            "SELECT e.ts, e.dist_id, e.kind, p.vendor, p.part, p.name, e.old_price, e.new_price "
+            "SELECT e.ts, e.dist_id, e.kind, p.vendor, p.part, p.name, p.category, e.old_price, e.new_price "
             "FROM events e LEFT JOIN products p ON p.dist_id=e.dist_id AND p.pid=e.pid "
             "WHERE e.ts >= ? ORDER BY e.ts DESC, e.dist_id, p.name", conn, params=(since,))
     finally:
@@ -343,6 +365,10 @@ def recent_changes(path, names_by_id, ts, days=7):
         "Стало, KZT": df["new_price"],
     })
     out["Изменение, %"] = (df["new_price"] / df["old_price"] - 1).round(4)  # доля: -0.3 = -30%
+    out["Категория"] = df["category"].fillna("")
+    out["Белый список"] = [
+        "да" if in_watch(watch, n, c) else "" for n, c in zip(out["Дистрибьютор"], out["Категория"])
+    ] if watch is not None else ""
     return out
 
 
@@ -368,107 +394,232 @@ def _telegram_send(token, chat_id, text):
         time.sleep(1)
 
 
-def build_digest_text(conn, names_by_id, ts, threshold_pct):
-    """Собирает текст сводки по неотправленным событиям. None, если событий нет."""
+# ---------- белый список категорий ----------
+WATCH_FILE = "watch_categories.json"
+
+
+def load_watchlist(path=WATCH_FILE):
+    """{имя дистрибьютора (нижний регистр): [список путей категорий как списков сегментов]}.
+    Нет файла -- None (тогда белый список не применяется, следим за всем)."""
+    import json
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        raw = json.load(f)
+    return {name.strip().lower(): [_segments(p) for p in paths] for name, paths in raw.items()}
+
+
+def _segments(path):
+    return [p.strip().lower() for p in str(path or "").split(" > ") if p.strip()]
+
+
+def in_watch(watch, dist_name, category):
+    """True, если категория товара совпадает с отмеченной или лежит внутри неё."""
+    if watch is None:
+        return True
+    seg = _segments(category)
+    return any(seg[:len(w)] == w for w in watch.get(str(dist_name).strip().lower(), []))
+
+
+def _price_moves(conn, where, params, watch, names_by_id):
+    """Изменения цен по позициям: первая старая цена -> последняя новая
+    (несколько мелких шагов за период складываются в одно изменение).
+    Возвращает два списка (в белом списке / прочие) кортежей (pct, dist, name, old, new)."""
     rows = conn.execute(
-        "SELECT e.id, e.ts, e.dist_id, e.kind, e.old_price, e.new_price, p.name, p.part "
-        "FROM events e LEFT JOIN products p ON p.dist_id=e.dist_id AND p.pid=e.pid "
-        "WHERE e.sent=0 ORDER BY e.id").fetchall()
-    suspicious = conn.execute(
-        "SELECT DISTINCT dist_id FROM runs WHERE status='suspicious' AND ts >= ?",
-        ((datetime.strptime(ts, "%Y-%m-%d %H:%M:%S") - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S"),)
-    ).fetchall()
-    if not rows and not suspicious:
+        "SELECT e.dist_id, e.pid, e.old_price, e.new_price, p.name, p.category FROM events e "
+        "LEFT JOIN products p ON p.dist_id=e.dist_id AND p.pid=e.pid "
+        f"WHERE e.kind='price' AND {where} ORDER BY e.id", params).fetchall()
+    moves = {}
+    for d, pid, old, new, name, cat in rows:
+        if (d, pid) in moves:
+            moves[(d, pid)][3] = new
+        else:
+            moves[(d, pid)] = [d, name, old, new, cat]
+    watched, other = [], []
+    for d, name, old, new, cat in moves.values():
+        if not old or not new:
+            continue
+        item = ((new / old - 1) * 100, d, name, old, new)
+        (watched if in_watch(watch, names_by_id.get(d, d), cat) else other).append(item)
+    return watched, other
+
+
+def build_digest_text(conn, names_by_id, ts, threshold_pct, watch):
+    """Короткая сводка по неотправленным событиям. (None, []), если сообщать нечего."""
+    ids = [r[0] for r in conn.execute("SELECT id FROM events WHERE sent=0")]
+    since = (datetime.strptime(ts, "%Y-%m-%d %H:%M:%S") - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+    suspicious = [d for (d,) in conn.execute(
+        "SELECT DISTINCT dist_id FROM runs WHERE status='suspicious' AND ts >= ?", (since,))]
+    if not ids and not suspicious:
         return None, []
     nm = lambda d: names_by_id.get(d, d)
-    short = lambda s, n=60: (s or "")[:n] + ("…" if s and len(s) > n else "")
+    short = lambda s, n=55: (s or "")[:n] + ("…" if s and len(s) > n else "")
 
-    big, small = [], 0
-    new_by, gone_by, back_by = {}, {}, {}
-    new_examples = []
-    for _id, _ts, d, kind, old, new, name, part in rows:
-        if kind == "price" and old and new:
-            pct = (new / old - 1) * 100
-            if abs(pct) >= threshold_pct:
-                big.append((pct, d, name, part, old, new))
-            else:
-                small += 1
-        elif kind == "new":
-            new_by[d] = new_by.get(d, 0) + 1
-            if len(new_examples) < 15:
-                new_examples.append((d, name, part, new))
-        elif kind == "gone":
-            gone_by[d] = gone_by.get(d, 0) + 1
-        elif kind == "back":
-            back_by[d] = back_by.get(d, 0) + 1
+    watched, other = _price_moves(conn, "e.sent=0", (), watch, names_by_id)
+    big = sorted((m for m in watched if abs(m[0]) >= threshold_pct), key=lambda m: -abs(m[0]))
+    big_other = sum(1 for m in other if abs(m[0]) >= threshold_pct)
 
-    first_ts = rows[0][1] if rows else ts
-    lines = [f"📊 Сводка изменений: {first_ts[:16]} → {ts[:16]}", ""]
-    down = sum(1 for b in big if b[0] < 0)
-    lines.append(f"Цены ≥{threshold_pct:g}%: {len(big)} (↓{down}, ↑{len(big) - down}); "
-                 f"остальные изменения цен: {small}")
-    lines.append(f"Новых позиций: {sum(new_by.values())}; пропало: {sum(gone_by.values())}; "
-                 f"вернулось: {sum(back_by.values())}")
-    if suspicious:
-        lines.append("⚠️ Резкое падение числа позиций за сутки (проверьте): "
-                     + ", ".join(nm(d) for (d,) in suspicious))
+    counts = {"new": {}, "gone": {}, "back": {}}
+    new_examples, other_new = [], 0
+    for d, pid, kind, price, name, cat in conn.execute(
+            "SELECT e.dist_id, e.pid, e.kind, e.new_price, p.name, p.category FROM events e "
+            "LEFT JOIN products p ON p.dist_id=e.dist_id AND p.pid=e.pid "
+            "WHERE e.sent=0 AND e.kind IN ('new','gone','back') ORDER BY e.id"):
+        if not in_watch(watch, nm(d), cat):
+            other_new += kind == "new"
+            continue
+        counts[kind][d] = counts[kind].get(d, 0) + 1
+        if kind == "new":
+            new_examples.append((d, name, price))
 
+    first = conn.execute("SELECT MIN(ts) FROM events WHERE sent=0").fetchone()[0] or ts
+    scope = "по белому списку категорий" if watch is not None else "по всем категориям"
+    lines = [f"📊 Сводка {first[:16]} → {ts[11:16]}, {scope}"]
     if big:
-        big.sort(key=lambda b: -abs(b[0]))
-        lines += ["", f"Крупные изменения цен (топ {min(len(big), 25)} из {len(big)}):"]
-        for pct, d, name, part, old, new in big[:25]:
-            arrow = "↓" if pct < 0 else "↑"
-            lines.append(f"{arrow}{abs(pct):.0f}% {nm(d)} | {short(part, 20)} | {short(name)} | "
-                         f"{_fmt_money(old)} → {_fmt_money(new)}")
-    if new_by:
-        lines += ["", "Новые позиции по дистрибьюторам: "
-                  + ", ".join(f"{nm(d)} {n}" for d, n in sorted(new_by.items(), key=lambda x: -x[1]))]
-        lines.append(f"Примеры (первые {len(new_examples)}):")
-        for d, name, part, price in new_examples:
-            lines.append(f"• {nm(d)} | {short(part, 20)} | {short(name)}"
-                         + (f" | {_fmt_money(price)}" if price else ""))
-    if gone_by:
-        lines += ["", "Пропали: " + ", ".join(f"{nm(d)} {n}" for d, n in sorted(gone_by.items()))]
-    if back_by:
-        lines += ["Вернулись: " + ", ".join(f"{nm(d)} {n}" for d, n in sorted(back_by.items()))]
-    lines += ["", "Полный список за 7 дней -- лист «Изменения» в файле закупщиков."]
-    return "\n".join(lines), [r[0] for r in rows]
+        down = sum(1 for m in big if m[0] < 0)
+        lines += ["", f"Цены ≥{threshold_pct:g}%: {len(big)} (↓{down} ↑{len(big) - down})"]
+        for pct, d, name, old, new in big[:15]:
+            lines.append(f"{'↓' if pct < 0 else '↑'}{abs(pct):.0f}% {nm(d)} · {_fmt_money(new)} "
+                         f"(было {_fmt_money(old)}) · {short(name)}")
+        if len(big) > 15:
+            lines.append(f"…и ещё {len(big) - 15}")
+    n_new = sum(counts["new"].values())
+    if n_new:
+        lines += ["", f"Новые: {n_new} — " + ", ".join(
+            f"{nm(d)} {n}" for d, n in sorted(counts["new"].items(), key=lambda x: -x[1]))]
+        for d, name, price in sorted(new_examples, key=lambda x: -(x[2] or 0))[:10]:
+            lines.append(f"• {nm(d)} · {_fmt_money(price) if price else '-'} · {short(name)}")
+    for kind, title in (("gone", "Пропали (нет 24 ч+)"), ("back", "Вернулись")):
+        if counts[kind]:
+            lines.append(f"{title}: " + ", ".join(f"{nm(d)} {n}" for d, n in sorted(counts[kind].items())))
+    if not big and not n_new and not counts["gone"] and not counts["back"]:
+        lines += ["", "По белому списку существенных изменений нет."]
+    if watch is not None and (big_other or other_new):
+        lines += ["", f"Прочие категории: цен ≥{threshold_pct:g}% — {big_other}, новых — {other_new}"]
+    if suspicious:
+        lines += ["", "⚠️ Резкое падение числа позиций за сутки: " + ", ".join(nm(d) for d in suspicious)]
+    lines += ["", "Подробно — лист «Изменения» в файле закупщиков."]
+    return "\n".join(lines), ids
 
 
-def send_digest(path, names_by_id, ts):
-    """Раз в сутки (после DIGEST_HOUR по Алматы, по умолчанию 9) отправляет в Telegram сводку
-    по ещё не отправленным событиям и помечает их отправленными.
-    Нужны TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID. Порог цены -- PRICE_ALERT_PCT (по умолчанию 10).
-    Возвращает True, если база изменилась (нужно выгрузить её заново)."""
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
-    if not (token and chat_id):
+def _tg_config():
+    token, chat_id = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
+    return (token, chat_id) if token and chat_id else None
+
+
+def send_digest(path, names_by_id, ts, watch=None):
+    """Раз в сутки (первый запуск после DIGEST_HOUR по Алматы, по умолчанию 9) -- короткая сводка
+    по неотправленным событиям; события помечаются отправленными.
+    Порог цены -- PRICE_ALERT_PCT (по умолчанию 10)."""
+    cfg = _tg_config()
+    if not cfg:
         print("  Telegram: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID не заданы -- сводка пропущена.")
         return False
     digest_hour = int(os.environ.get("DIGEST_HOUR", "9"))
     threshold = float(os.environ.get("PRICE_ALERT_PCT", "10"))
     today, hour = ts[:10], int(ts[11:13])
-
     conn = sqlite3.connect(path)
     try:
-        conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+        migrate(conn)
         row = conn.execute("SELECT value FROM meta WHERE key='digest_date'").fetchone()
         if hour < digest_hour or (row and row[0] == today):
-            print(f"  Telegram: сводка не требуется (отправляется раз в сутки после {digest_hour}:00)")
+            print(f"  Telegram: сводка не требуется (раз в сутки после {digest_hour}:00)")
             return False
-        text, ids = build_digest_text(conn, names_by_id, ts, threshold)
+        text, ids = build_digest_text(conn, names_by_id, ts, threshold, watch)
         if text:
-            _telegram_send(token, chat_id, text)  # при ошибке исключение: события останутся неотправленными
+            _telegram_send(*cfg, text)  # при ошибке исключение: события останутся неотправленными
             print(f"  Telegram: сводка отправлена ({len(ids)} событий)")
-        else:
-            print("  Telegram: новых событий нет, сводка не отправлялась")
         with conn:
-            if ids:
-                conn.executemany("UPDATE events SET sent=1 WHERE id=?", [(i,) for i in ids])
+            conn.executemany("UPDATE events SET sent=1 WHERE id=?", [(i,) for i in ids])
             conn.execute("INSERT OR REPLACE INTO meta VALUES ('digest_date', ?)", (today,))
         return True
     finally:
         conn.close()
+
+
+def send_urgent(path, names_by_id, ts, watch=None):
+    """Сразу после загрузки: резкие изменения цен ЭТОГО запуска по белому списку
+    (порог URGENT_PCT, по умолчанию 20%). В ежедневную сводку они тоже попадут."""
+    cfg = _tg_config()
+    if not cfg or watch is None:
+        return
+    limit = float(os.environ.get("URGENT_PCT", "20"))
+    conn = sqlite3.connect(path)
+    try:
+        watched, _ = _price_moves(conn, "e.ts=?", (ts,), watch, names_by_id)
+    finally:
+        conn.close()
+    hits = sorted((m for m in watched if abs(m[0]) >= limit), key=lambda m: -abs(m[0]))
+    if not hits:
+        return
+    lines = [f"⚡ Резкие изменения цен (≥{limit:g}%), {ts[11:16]}:"]
+    for pct, d, name, old, new in hits[:15]:
+        lines.append(f"{'↓' if pct < 0 else '↑'}{abs(pct):.0f}% {names_by_id.get(d, d)} · "
+                     f"{_fmt_money(new)} (было {_fmt_money(old)}) · {(name or '')[:55]}")
+    if len(hits) > 15:
+        lines.append(f"…и ещё {len(hits) - 15}")
+    _telegram_send(*cfg, "\n".join(lines))
+    print(f"  Telegram: срочное сообщение ({len(hits)} позиций)")
+
+
+# ---------- аналоги: минимальная цена у других дистрибьюторов ----------
+def model_tokens(name):
+    """Похожие на модель/артикул куски названия: буквы+цифры, от 6 знаков."""
+    out = set()
+    for t in re.findall(r"[0-9A-Za-zА-Яа-я][0-9A-Za-zА-Яа-я\-/.]{4,}", name or ""):
+        n = norm_part(t)
+        if n and len(n) >= 6 and re.search(r"\d", n) and re.search(r"[A-ZА-Я]", n):
+            out.add(n)
+    return sorted(out, key=len, reverse=True)
+
+
+def find_analogs(path, target_id, names_by_id):
+    """Для каждой активной позиции target_id -- самая дешёвая активная позиция других
+    дистрибьюторов с тем же артикулом (или с моделью из названия, если артикул не совпал).
+    Возвращает {pid: {колонка: значение}}."""
+    conn = sqlite3.connect(path)
+    try:
+        rows = conn.execute(
+            "SELECT dist_id, pid, name, vendor_norm, part_norm, price, qty FROM products WHERE active=1").fetchall()
+    finally:
+        conn.close()
+    index = {}
+    for d, pid, name, vnorm, pnorm, price, qty in rows:
+        if d != target_id and pnorm and price and price > 0:
+            index.setdefault(pnorm, []).append((price, d, name, vnorm, qty))
+    for lst in index.values():
+        lst.sort(key=lambda x: x[0])
+
+    out = {}
+    for d, pid, name, vnorm, pnorm, price, qty in rows:
+        if d != target_id:
+            continue
+        cand, how = None, None
+        if pnorm and pnorm in index:
+            cand, how = index[pnorm], "артикул"
+        else:
+            for tok in model_tokens(name):
+                if tok in index:
+                    cand, how = index[tok], "модель в названии"
+                    break
+        if not cand:
+            continue
+        best_price, best_d, best_name, best_vnorm, best_qty = cand[0]
+        name_norm = re.sub(r"[^0-9a-zа-я]", "", (name or "").lower())
+        if best_vnorm and vnorm is None and best_vnorm not in name_norm:
+            how += ", бренд?"  # бренд аналога не встречается в нашем названии -- проверить
+        if (name or "").lower().startswith("уц"):
+            how += ", уценка"
+        diff = (price - best_price) if price else None
+        out[pid] = {
+            "Мин. цена у": names_by_id.get(best_d, best_d),
+            "Мин. цена": best_price,
+            "Разница, KZT": diff,
+            "Разница, %": (diff / best_price) if diff is not None else None,
+            "Кол-во там": best_qty,
+            "Аналог": f"{how}: {(best_name or '')[:80]}",
+        }
+    return out
 
 
 def update_history(dfs_by_id, names_by_id, ts, local_path=None):
