@@ -342,7 +342,7 @@ def recent_changes(path, names_by_id, ts, days=7):
         "Было, KZT": df["old_price"],
         "Стало, KZT": df["new_price"],
     })
-    out["Изменение, %"] = ((df["new_price"] / df["old_price"] - 1) * 100).round(1)
+    out["Изменение, %"] = (df["new_price"] / df["old_price"] - 1).round(4)  # доля: -0.3 = -30%
     return out
 
 
