@@ -322,6 +322,14 @@ def format_worksheet(ws, df):
         if date_col:
             ws.cell(row=row, column=date_col).number_format = "dd.mm.yyyy"
 
+    # колонки аналогов (есть только на листах из ANALOGS_FOR)
+    extra_formats = {"Мин. цена": "#,##0", "Разница, KZT": "#,##0", "Разница, %": "0.0%", "Кол-во там": "#,##0"}
+    for header, fmt in extra_formats.items():
+        if header in df.columns:
+            col = df.columns.get_loc(header) + 1
+            for row in range(2, n_rows + 1):
+                ws.cell(row=row, column=col).number_format = fmt
+
 
 def build_summary_sheet(wb, distributors_and_sheets, run_started_dt):
     """Создаёт первый лист 'Сводка': по каждому дистрибьютору -- когда получены
@@ -574,11 +582,25 @@ def main():
     changes_df = None
     names_by_id = {d["id"]: d["name"] for d in combined_by_id.values()}
     history_ts = run_started_dt.strftime("%Y-%m-%d %H:%M:%S")
+    watch = None
+    buyers_dfs = dict(dfs_by_id)  # для файла закупщиков: сюда добавятся колонки аналогов
     try:
         import history
+        watch = history.load_watchlist()
+        print(f"  Белый список категорий: {'нет файла, следим за всем' if watch is None else f'{len(watch)} дистрибьюторов'}")
         history_path = history.sync_in(dfs_by_id, names_by_id, history_ts)
         if history_path:
-            changes_df = history.recent_changes(history_path, names_by_id, history_ts, days=7)
+            changes_df = history.recent_changes(history_path, names_by_id, history_ts, days=7, watch=watch)
+            # аналоги: минимальная цена у других дистрибьюторов (ANALOGS_FOR -- имена через запятую)
+            targets = {n.strip().lower() for n in os.environ.get("ANALOGS_FOR", "pulser").split(",") if n.strip()}
+            for dist_id, name in names_by_id.items():
+                if name.strip().lower() in targets and dist_id in dfs_by_id:
+                    analogs = history.find_analogs(history_path, dist_id, names_by_id)
+                    df = dfs_by_id[dist_id].copy()
+                    for col in ["Мин. цена у", "Мин. цена", "Разница, KZT", "Разница, %", "Кол-во там", "Аналог"]:
+                        df[col] = [analogs.get(int(pid), {}).get(col) for pid in df["ID"]]
+                    buyers_dfs[dist_id] = df
+                    print(f"  Аналоги для {name}: найдено {len(analogs)} из {len(df)}")
     except Exception as e:
         history_failed = True
         print(f"ВНИМАНИЕ: история не обновлена: {e}")
@@ -586,7 +608,7 @@ def main():
     print("--- Файл для закупщиков (полный) ---")
     buyers_entries = [(d["id"], d["name"]) for d in DISTRIBUTORS]
     buyers_sheets = build_excel_file(
-        "pricelist_buyers.xlsx", buyers_entries, dfs_by_id, run_started_dt,
+        "pricelist_buyers.xlsx", buyers_entries, buyers_dfs, run_started_dt,
         include_summary=True, stats_by_id=stats_by_id, changes_df=changes_df
     )
     if buyers_sheets:
@@ -606,7 +628,8 @@ def main():
     # --- история: выгрузка базы обратно и сводка в Telegram ---
     if history_path:
         try:
-            history.send_digest(history_path, names_by_id, history_ts)  # помечает отправленные события в базе
+            history.send_urgent(history_path, names_by_id, history_ts, watch)
+            history.send_digest(history_path, names_by_id, history_ts, watch)  # помечает отправленные события в базе
         except Exception as e:
             print(f"ВНИМАНИЕ: сводка в Telegram не отправлена: {e}")
         try:
