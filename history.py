@@ -608,7 +608,7 @@ def notify_failures(path, names_by_id, ts, failed_ids, ok_ids):
                 if d not in state:
                     conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (f"fail:{d}", ts))
                     msgs.append(f"⚠️ {names_by_id.get(d, d)}: данные не получены ({ts[11:16]}). "
-                                f"В прайсе оставлен лист из прошлой выгрузки.")
+                                f"Лист в прайсе не обновлялся (остался прежним, если был).")
             for d, since in state.items():
                 if d in ok_ids:
                     conn.execute("DELETE FROM meta WHERE key=?", (f"fail:{d}",))
