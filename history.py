@@ -37,6 +37,13 @@ RELEASE_TAG = "db"
 DB_ASSET = "history.sqlite"
 TMP_ASSET = "history_new.sqlite"
 GONE_HOURS = float(os.environ.get("GONE_HOURS", "24"))
+# Аномальная выгрузка цен: за один запуск у дистрибьютора изменились на ANOMALY_PCT% и больше
+# не меньше ANOMALY_MIN позиций и не меньше ANOMALY_SHARE от всех позиций.
+ANOMALY_PCT = float(os.environ.get("ANOMALY_PCT", "30"))
+ANOMALY_MIN = int(os.environ.get("ANOMALY_MIN", "20"))
+ANOMALY_SHARE = float(os.environ.get("ANOMALY_SHARE", "0.02"))
+ANOMALY_HOURS = float(os.environ.get("ANOMALY_HOURS", "24"))  # сколько часов держать пометку в прайсе
+LAST_RESULTS = {}  # итоги последнего sync_in по дистрибьюторам (для основного скрипта)
 DROP_ALARM = 0.30
 
 SCHEMA = """
@@ -69,7 +76,7 @@ CREATE INDEX IF NOT EXISTS ix_events_sent ON events(sent);
 CREATE TABLE IF NOT EXISTS runs (
     ts TEXT NOT NULL,
     dist_id TEXT NOT NULL,
-    status TEXT NOT NULL,          -- ok / first_load / suspicious
+    status TEXT NOT NULL,          -- ok / first_load / suspicious / anomaly
     n_items INTEGER, n_new INTEGER, n_price INTEGER, n_gone INTEGER, n_back INTEGER
 );
 """
@@ -263,11 +270,23 @@ def apply_distributor(conn, dist_id, df, ts):
     conn.executemany(
         "INSERT INTO events (ts,dist_id,pid,kind,old_price,new_price) VALUES (?,?,?,?,?,?)", events)
 
-    status = "first_load" if first_load else ("suspicious" if suspicious else "ok")
+    # --- проверка на аномальную выгрузку цен ---
+    big = [(new / old - 1) * 100 for (_t, _d, _p, kind, old, new) in events
+           if kind == "price" and abs((new / old - 1) * 100) >= ANOMALY_PCT]
+    up, down = sum(1 for x in big if x > 0), sum(1 for x in big if x < 0)
+    anomaly = (not first_load and len(big) >= ANOMALY_MIN and len(big) >= ANOMALY_SHARE * max(n_now, 1))
+    if anomaly:
+        # изменения цен этой загрузки в журнале остаются (видны на листе "Изменения"),
+        # но в сводки и срочные сообщения не идут: sent=2
+        conn.execute("UPDATE events SET sent=2 WHERE ts=? AND dist_id=? AND kind='price'", (ts, dist_id))
+        conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (f"anomaly:{dist_id}", ts))
+
+    status = ("first_load" if first_load else "suspicious" if suspicious
+              else "anomaly" if anomaly else "ok")
     conn.execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?)",
                  (ts, dist_id, status, n_now, n_new, n_price, n_gone, n_back))
     return {"status": status, "items": n_now, "new": n_new, "price": n_price,
-            "gone": n_gone, "back": n_back}
+            "gone": n_gone, "back": n_back, "anomaly": (up, down) if anomaly else None}
 
 
 def migrate(conn):
@@ -302,6 +321,7 @@ def sync_in(dfs_by_id, names_by_id, ts, local_path=None):
         else:
             print("  История: базы ещё нет -- создаю новую")
 
+    LAST_RESULTS.clear()
     conn = sqlite3.connect(path)
     conn.executescript(SCHEMA)
     migrate(conn)
@@ -311,9 +331,14 @@ def sync_in(dfs_by_id, names_by_id, ts, local_path=None):
             try:
                 with conn:  # транзакция на дистрибьютора: при ошибке откатывается целиком
                     res = apply_distributor(conn, dist_id, df, ts)
+                LAST_RESULTS[dist_id] = res
                 print(f"  История [{name}]: {res['status']}, позиций {res['items']}, "
                       f"новых {res['new']}, цен изменено {res['price']}, "
                       f"пропало {res['gone']}, вернулось {res['back']}")
+                if res["anomaly"]:
+                    print(f"    ВНИМАНИЕ: аномальная выгрузка цен у {name}: на {ANOMALY_PCT:g}%+ "
+                          f"изменились {sum(res['anomaly'])} позиций (вверх {res['anomaly'][0]}, "
+                          f"вниз {res['anomaly'][1]})")
                 if res["status"] == "suspicious":
                     print(f"    ВНИМАНИЕ: у {name} позиций резко меньше, чем раньше -- "
                           f"счётчики 'пропала' не обновлялись")
@@ -349,7 +374,7 @@ def recent_changes(path, names_by_id, ts, days=7, watch=None):
     conn = sqlite3.connect(path)
     try:
         df = pd.read_sql_query(
-            "SELECT e.ts, e.dist_id, e.kind, p.vendor, p.part, p.name, p.category, e.old_price, e.new_price "
+            "SELECT e.ts, e.dist_id, e.kind, e.sent, p.vendor, p.part, p.name, p.category, e.old_price, e.new_price "
             "FROM events e LEFT JOIN products p ON p.dist_id=e.dist_id AND p.pid=e.pid "
             "WHERE e.ts >= ? ORDER BY e.ts DESC, e.dist_id, p.name", conn, params=(since,))
     finally:
@@ -357,7 +382,8 @@ def recent_changes(path, names_by_id, ts, days=7, watch=None):
     out = pd.DataFrame({
         "Дата": pd.to_datetime(df["ts"]),
         "Дистрибьютор": df["dist_id"].map(lambda d: names_by_id.get(d, d)),
-        "Событие": df["kind"].map(KIND_RU),
+        "Событие": [KIND_RU.get(k, k) + (" (аномальная выгрузка)" if k == "price" and sent == 2 else "")
+                    for k, sent in zip(df["kind"], df["sent"])],
         "Производитель": df["vendor"].fillna("").replace("-", ""),
         "Артикул": df["part"].fillna(""),
         "Наименование": df["name"].fillna(""),
@@ -450,7 +476,8 @@ def build_digest_text(conn, names_by_id, ts, threshold_pct, watch):
     since = (datetime.strptime(ts, "%Y-%m-%d %H:%M:%S") - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
     suspicious = [d for (d,) in conn.execute(
         "SELECT DISTINCT dist_id FROM runs WHERE status='suspicious' AND ts >= ?", (since,))]
-    if not ids and not suspicious:
+    if not ids and not suspicious and not conn.execute(
+            "SELECT 1 FROM runs WHERE status='anomaly' AND ts >= ?", (since,)).fetchone():
         return None, []
     nm = lambda d: names_by_id.get(d, d)
     short = lambda s, n=55: (s or "")[:n] + ("…" if s and len(s) > n else "")
@@ -498,6 +525,11 @@ def build_digest_text(conn, names_by_id, ts, threshold_pct, watch):
         lines += ["", f"Прочие категории: цен ≥{threshold_pct:g}% — {big_other}, новых — {other_new}"]
     if suspicious:
         lines += ["", "⚠️ Резкое падение числа позиций за сутки: " + ", ".join(nm(d) for d in suspicious)]
+    anomalies = [d for (d,) in conn.execute(
+        "SELECT DISTINCT dist_id FROM runs WHERE status='anomaly' AND ts >= ?", (since,))]
+    if anomalies:
+        lines += ["", "🚨 Аномальные выгрузки цен за сутки (их изменения в сводку не вошли): "
+                  + ", ".join(nm(d) for d in anomalies)]
     lines += ["", "Подробно — лист «Изменения» в файле закупщиков."]
     return "\n".join(lines), ids
 
@@ -546,7 +578,7 @@ def send_urgent(path, names_by_id, ts, watch=None):
     limit = float(os.environ.get("URGENT_PCT", "20"))
     conn = sqlite3.connect(path)
     try:
-        watched, _ = _price_moves(conn, "e.ts=?", (ts,), watch, names_by_id)
+        watched, _ = _price_moves(conn, "e.ts=? AND e.sent=0", (ts,), watch, names_by_id)
     finally:
         conn.close()
     hits = sorted((m for m in watched if abs(m[0]) >= limit), key=lambda m: -abs(m[0]))
@@ -560,6 +592,61 @@ def send_urgent(path, names_by_id, ts, watch=None):
         lines.append(f"…и ещё {len(hits) - 15}")
     _telegram_send(*cfg, "\n".join(lines))
     print(f"  Telegram: срочное сообщение ({len(hits)} позиций)")
+
+
+def notify_failures(path, names_by_id, ts, failed_ids, ok_ids):
+    """Telegram: один раз при начале сбоя дистрибьютора и один раз при восстановлении
+    (а не каждые 30 минут). Состояние хранится в таблице meta базы."""
+    cfg = _tg_config()
+    conn = sqlite3.connect(path)
+    try:
+        migrate(conn)
+        state = {k[5:]: v for k, v in conn.execute("SELECT key, value FROM meta WHERE key LIKE 'fail:%'")}
+        msgs = []
+        with conn:
+            for d in failed_ids:
+                if d not in state:
+                    conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (f"fail:{d}", ts))
+                    msgs.append(f"⚠️ {names_by_id.get(d, d)}: данные не получены ({ts[11:16]}). "
+                                f"В прайсе оставлен лист из прошлой выгрузки.")
+            for d, since in state.items():
+                if d in ok_ids:
+                    conn.execute("DELETE FROM meta WHERE key=?", (f"fail:{d}",))
+                    msgs.append(f"✅ {names_by_id.get(d, d)}: данные снова получены "
+                                f"(сбой с {since[8:10]}.{since[5:7]} {since[11:16]}).")
+        if msgs and cfg:
+            _telegram_send(*cfg, "\n".join(msgs))
+    finally:
+        conn.close()
+
+
+def notify_anomalies(names_by_id):
+    """Telegram сразу после загрузки: у кого в этом запуске аномальная выгрузка цен."""
+    cfg = _tg_config()
+    msgs = []
+    for d, res in LAST_RESULTS.items():
+        if res.get("anomaly"):
+            up, down = res["anomaly"]
+            msgs.append(f"🚨 {names_by_id.get(d, d)}: похоже на ошибочную выгрузку цен — {up + down} позиций "
+                        f"изменились на {ANOMALY_PCT:g}% и больше (↑{up} ↓{down}). Изменения не включены "
+                        f"в сводки, лист в прайсе помечен красным на {ANOMALY_HOURS:g} ч.")
+    if msgs and cfg:
+        _telegram_send(*cfg, "\n".join(msgs))
+
+
+def active_anomalies(path, ts):
+    """{dist_id: время аномалии} -- у кого аномалия была за последние ANOMALY_HOURS часов."""
+    conn = sqlite3.connect(path)
+    try:
+        migrate(conn)
+        now = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
+        out = {}
+        for key, when in conn.execute("SELECT key, value FROM meta WHERE key LIKE 'anomaly:%'"):
+            if (now - datetime.strptime(when, "%Y-%m-%d %H:%M:%S")).total_seconds() / 3600 < ANOMALY_HOURS:
+                out[key[8:]] = when
+        return out
+    finally:
+        conn.close()
 
 
 # ---------- аналоги: минимальная цена у других дистрибьюторов ----------
