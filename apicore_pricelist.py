@@ -518,10 +518,17 @@ def download_previous_file(folder_id, filename, local_path):
 def load_previous_sheet(prev_path, name):
     """Лист дистрибьютора из прошлой версии файла. Возвращает (df, время получения данных) или (None, None)."""
     if not prev_path:
+        print(f"  {name}: прошлая версия файла недоступна (не найдена на Диске или не скачалась)")
         return None, None
     try:
         df = pd.read_excel(prev_path, sheet_name=sanitize_sheet_name(name))
-    except Exception:
+    except Exception as e:
+        try:
+            sheets = pd.ExcelFile(prev_path).sheet_names
+        except Exception:
+            sheets = "файл не читается"
+        print(f"  {name}: в прошлой версии файла нет листа '{sanitize_sheet_name(name)}' "
+              f"({type(e).__name__}); листы в файле: {sheets}")
         return None, None
     if "Дата изм. стока" in df.columns:
         df["Дата изм. стока"] = pd.to_datetime(df["Дата изм. стока"], errors="coerce").dt.date
@@ -774,11 +781,11 @@ def main():
               f"-- в файлах оставлены их листы из прошлой версии (если были).")
     missing = sorted(set(missing_buyers) | set(missing_managers))
     if missing:
-        print(f"ВНИМАНИЕ: листов нет совсем (ни свежих данных, ни прошлой версии): {', '.join(missing)}")
-    # Запуск помечается ошибкой, только если чего-то не хватает в файлах или сломалась история.
-    # Сбой дистрибьютора, закрытый листом из прошлой версии, -- предупреждение, а не ошибка
-    # (о нём придёт сообщение в Telegram, а в "Сводке" будет видно, что данные устарели).
-    if missing or history_failed:
+        print(f"ВНИМАНИЕ: листа нет в файлах (ни свежих данных, ни прошлой версии): {', '.join(missing)}. "
+              f"Если в файле он был единственным, файл не перезаписывался и остался прежним.")
+    # Запуск помечается ошибкой в GitHub только при сбое истории. Сбой дистрибьютора --
+    # предупреждение: о нём приходит сообщение в Telegram, а в "Сводке" видно, что данные устарели.
+    if history_failed:
         raise SystemExit(1)
 
 
