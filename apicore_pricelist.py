@@ -262,7 +262,7 @@ def fetch_distributor_df(distributor_id, run_started_at):
 
     # то же самое для штрихкода, NTIN и даты изменения остатка -- если пусто у всех товаров, колонка не нужна
     for col in ["Штрихкод", "NTIN", "Дата изм. стока"]:
-        if (df[col].astype(str).str.strip() == "").all():
+        if (df[col].fillna("").astype(str).str.strip() == "").all():
             df = df.drop(columns=[col])
 
     return df, stats
@@ -540,14 +540,14 @@ def stats_from_df(df):
     qty = pd.to_numeric(df.get("Наличие, шт"), errors="coerce").fillna(0)
     brands = None
     if "Производитель" in df.columns:
-        v = df["Производитель"].astype(str).str.strip().str.lower()
+        v = df["Производитель"].fillna("").astype(str).str.strip().str.lower()
         brands = v[(v != "-") & (v != "nan") & (v != "")].nunique() or None
     cat_cols = [c for c in df.columns if str(c).startswith("Категория")]
     chains = []
-    for rec in df[cat_cols].astype(str).itertuples(index=False):
+    for rec in df[cat_cols].fillna("").astype(str).itertuples(index=False):
         parts = []
         for x in rec:
-            if x and x != "nan":
+            if isinstance(x, str) and x and x != "nan":
                 parts += [p.strip() for p in x.split(" > ")]
         if parts and parts != ["Без категории"]:
             chains.append(parts)
@@ -616,7 +616,11 @@ def build_excel_file(out_file, distributor_entries, dfs_by_id, run_started_dt, i
             if df is None:
                 missing.append(name)
                 continue
-            stats = stats_from_df(df)
+            try:
+                stats = stats_from_df(df)
+            except Exception as e:  # итоги для "Сводки" не должны ломать выпуск файла
+                print(f"  {name}: итоги по старому листу не посчитаны ({e})")
+                stats = None
             flag = ("stale", "НЕ ОБНОВЛЕНО: дистрибьютор не ответил, данные от "
                              + (received.strftime("%d.%m.%Y %H:%M") if received else "?"))
             print(f"  {name}: данных нет, оставлен лист из прошлой версии файла "
