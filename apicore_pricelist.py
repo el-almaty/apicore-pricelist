@@ -331,6 +331,21 @@ def format_worksheet(ws, df):
                 ws.cell(row=row, column=col).number_format = fmt
 
 
+# пометки проблемных дистрибьюторов: (цвет ярлычка листа, цвет заливки шапки/ячеек)
+FLAG_STYLE = {
+    "stale": ("FFC000", "FFEB9C"),    # жёлтый: данные не получены, лист из прошлой выгрузки
+    "anomaly": ("FF0000", "FFC7CE"),  # красный: подозрение на ошибочную выгрузку цен
+}
+
+
+def mark_sheet(ws, kind):
+    """Цветной ярлычок листа и заливка строки заголовков."""
+    tab, fill = FLAG_STYLE[kind]
+    ws.sheet_properties.tabColor = tab
+    for cell in ws[1]:
+        cell.fill = PatternFill(start_color=fill, end_color=fill, fill_type="solid")
+
+
 def build_summary_sheet(wb, distributors_and_sheets, run_started_dt):
     """Создаёт первый лист 'Сводка': по каждому дистрибьютору -- когда получены
     данные и сколько часов назад, с цветовой индикацией:
@@ -342,21 +357,30 @@ def build_summary_sheet(wb, distributors_and_sheets, run_started_dt):
     headers = [
         "Дистрибьютор", "Данные получены", "Обновлено, часов назад",
         "SKU", "В наличии", "Бренды", "~Сток",
-        "Кат1", "Кат2", "Кат3", "Кат4", "Без цены",
+        "Кат1", "Кат2", "Кат3", "Кат4", "Без цены", "Статус",
     ]
     for col_idx, header in enumerate(headers, start=1):
         ws.cell(row=1, column=col_idx, value=header).font = Font(bold=True)
 
     row = 2
-    for name, sheet_name, stats in distributors_and_sheets:
+    for name, sheet_name, stats, received_dt, flag in distributors_and_sheets:
         ws.cell(row=row, column=1, value=name)
-        cell_b = ws.cell(row=row, column=2, value=run_started_dt.replace(tzinfo=None))
+        # received_dt -- если лист взят из прошлой версии файла (дистрибьютор не ответил),
+        # здесь время тех старых данных, и индикатор свежести покажет, что они устарели
+        cell_b = ws.cell(row=row, column=2, value=(received_dt or run_started_dt).replace(tzinfo=None))
         cell_b.number_format = "dd.mm.yyyy hh:mm:ss"
         cell_c = ws.cell(row=row, column=3, value=f"=NOW()-B{row}")
         cell_c.number_format = "[h]:mm"
         # кликабельная ссылка на лист этого дистрибьютора
         ws.cell(row=row, column=1).hyperlink = f"#'{sheet_name}'!A1"
         ws.cell(row=row, column=1).font = Font(color="0563C1", underline="single")
+        if flag:
+            kind, text = flag
+            fill = PatternFill(start_color=FLAG_STYLE[kind][1], end_color=FLAG_STYLE[kind][1], fill_type="solid")
+            ws.cell(row=row, column=1).fill = fill
+            status_cell = ws.cell(row=row, column=13, value=text)
+            status_cell.fill = fill
+            status_cell.font = Font(bold=True)
 
         # итоги по дистрибьютору (статические значения, посчитаны при сборке файла);
         # "-" там, где данных нет (нет колонки производителя / такого уровня категорий)
@@ -387,7 +411,7 @@ def build_summary_sheet(wb, distributors_and_sheets, run_started_dt):
         ws.conditional_formatting.add(rng, rule_yellow)
         ws.conditional_formatting.add(rng, rule_green)
 
-    widths = [32, 22, 24, 9, 11, 9, 18, 7, 7, 7, 7, 11]
+    widths = [32, 22, 24, 9, 11, 9, 18, 7, 7, 7, 7, 11, 60]
     for col_idx, width in enumerate(widths, start=1):
         ws.column_dimensions[get_column_letter(col_idx)].width = width
     ws.freeze_panes = "A2"
@@ -469,6 +493,74 @@ def upload_to_bitrix_disk(local_file_path, folder_id, filename):
     return step2_result["result"]
 
 
+def download_previous_file(folder_id, filename, local_path):
+    """Скачивает текущую версию файла с Диска Bitrix24 (нужна, чтобы взять из неё
+    листы дистрибьюторов, которые в этот раз не ответили). Возвращает путь или None."""
+    try:
+        file_id = find_existing_file_id(folder_id, filename)
+        if not file_id:
+            return None
+        resp = requests.post(f"{BITRIX_WEBHOOK}disk.file.get", data={"id": file_id}, timeout=60)
+        resp.raise_for_status()
+        url = resp.json().get("result", {}).get("DOWNLOAD_URL")
+        if not url:
+            return None
+        r = requests.get(url, timeout=180)
+        r.raise_for_status()
+        with open(local_path, "wb") as f:
+            f.write(r.content)
+        return local_path
+    except Exception as e:
+        print(f"  Не удалось скачать прошлую версию '{filename}': {e}")
+        return None
+
+
+def load_previous_sheet(prev_path, name):
+    """Лист дистрибьютора из прошлой версии файла. Возвращает (df, время получения данных) или (None, None)."""
+    if not prev_path:
+        return None, None
+    try:
+        df = pd.read_excel(prev_path, sheet_name=sanitize_sheet_name(name))
+    except Exception:
+        return None, None
+    if "Дата изм. стока" in df.columns:
+        df["Дата изм. стока"] = pd.to_datetime(df["Дата изм. стока"], errors="coerce").dt.date
+    received = None
+    if "Данные получены" in df.columns and len(df):
+        try:
+            received = datetime.strptime(str(df["Данные получены"].iloc[0]), "%d.%m.%Y %H:%M:%S")
+        except ValueError:
+            pass
+    return df, received
+
+
+def stats_from_df(df):
+    """Итоги для 'Сводки' по готовому листу (для листов из прошлой версии файла)."""
+    price = pd.to_numeric(df.get("Цена, KZT"), errors="coerce")
+    qty = pd.to_numeric(df.get("Наличие, шт"), errors="coerce").fillna(0)
+    brands = None
+    if "Производитель" in df.columns:
+        v = df["Производитель"].astype(str).str.strip().str.lower()
+        brands = v[(v != "-") & (v != "nan") & (v != "")].nunique() or None
+    cat_cols = [c for c in df.columns if str(c).startswith("Категория")]
+    chains = []
+    for rec in df[cat_cols].astype(str).itertuples(index=False):
+        parts = []
+        for x in rec:
+            if x and x != "nan":
+                parts += [p.strip() for p in x.split(" > ")]
+        if parts and parts != ["Без категории"]:
+            chains.append(parts)
+    return {
+        "sku": len(df),
+        "in_stock": int((qty > 0).sum()),
+        "brands": brands,
+        "stock_value": float((price.fillna(0) * qty.clip(lower=0)).sum()),
+        "cat_levels": [len({tuple(c[:lvl]) for c in chains if len(c) >= lvl}) for lvl in range(1, 5)],
+        "no_price": int((price.isna() | (price <= 0)).sum()),
+    }
+
+
 def build_changes_sheet(wb, changes_df, position):
     """Лист 'Изменения': события из базы истории за последние дни (новые позиции,
     изменения цен, пропажи). Данные -- готовые значения; лист обновляется при каждом запуске."""
@@ -500,18 +592,35 @@ def build_changes_sheet(wb, changes_df, position):
 
 
 def build_excel_file(out_file, distributor_entries, dfs_by_id, run_started_dt, include_summary,
-                     exclude_columns=None, stats_by_id=None, changes_df=None):
+                     exclude_columns=None, stats_by_id=None, changes_df=None, previous_file=None,
+                     flags_by_id=None):
     """Собирает один Excel-файл из уже полученных данных.
     distributor_entries -- список (id, name) в нужном порядке для этого файла.
     dfs_by_id -- общий кэш {distributor_id: df} для ВСЕХ когда-либо запрошенных дистрибьюторов.
     exclude_columns -- колонки, которые не нужны именно в этом файле (напр. для менеджеров).
-    Возвращает (dfs_by_sheet, succeeded_names) для лога, либо None, если нечего сохранять."""
+    previous_file -- скачанная прошлая версия этого файла: из неё берутся листы
+    дистрибьюторов, которые в этот раз не ответили.
+    Возвращает (dfs_by_sheet или None, список дистрибьюторов, для которых листа нет вовсе)."""
     dfs_by_sheet = {}
     succeeded_names = []
+    missing = []  # не ответили и в прошлой версии файла их листа тоже нет
     for dist_id, name in distributor_entries:
-        if dist_id not in dfs_by_id:
-            continue  # не получилось при сборе (см. failed в main) -- пропускаем молча
-        df = dfs_by_id[dist_id]
+        received = None
+        stats = (stats_by_id or {}).get(dist_id)
+        flag = (flags_by_id or {}).get(dist_id)
+        if dist_id in dfs_by_id:
+            df = dfs_by_id[dist_id]
+        else:
+            # дистрибьютор не ответил -- берём его лист из прошлой версии файла
+            df, received = load_previous_sheet(previous_file, name)
+            if df is None:
+                missing.append(name)
+                continue
+            stats = stats_from_df(df)
+            flag = ("stale", "НЕ ОБНОВЛЕНО: дистрибьютор не ответил, данные от "
+                             + (received.strftime("%d.%m.%Y %H:%M") if received else "?"))
+            print(f"  {name}: данных нет, оставлен лист из прошлой версии файла "
+                  f"(данные от {received.strftime('%d.%m.%Y %H:%M') if received else '?'})")
         if exclude_columns:
             cols_to_drop = [c for c in exclude_columns if c in df.columns]
             if cols_to_drop:
@@ -523,11 +632,11 @@ def build_excel_file(out_file, distributor_entries, dfs_by_id, run_started_dt, i
             sheet_name = base_name[: 31 - len(suffix)] + suffix
             i += 1
         dfs_by_sheet[sheet_name] = df
-        succeeded_names.append((name, sheet_name, (stats_by_id or {}).get(dist_id)))
+        succeeded_names.append((name, sheet_name, stats, received, flag))
 
     if not dfs_by_sheet:
         print(f"  Пропускаю {out_file}: нет ни одного успешно обработанного дистрибьютора для этого файла.")
-        return None
+        return None, missing
 
     with pd.ExcelWriter(out_file, engine="openpyxl") as writer:
         for sheet_name, df in dfs_by_sheet.items():
@@ -536,6 +645,9 @@ def build_excel_file(out_file, distributor_entries, dfs_by_id, run_started_dt, i
     wb = load_workbook(out_file)
     for sheet_name, df in dfs_by_sheet.items():
         format_worksheet(wb[sheet_name], df)
+    for _name, sheet_name, _stats, _received, flag in succeeded_names:
+        if flag:
+            mark_sheet(wb[sheet_name], flag[0])
     if include_summary:
         build_summary_sheet(wb, succeeded_names, run_started_dt)
     if changes_df is not None:
@@ -544,7 +656,7 @@ def build_excel_file(out_file, distributor_entries, dfs_by_id, run_started_dt, i
 
     total_rows = sum(len(df) for df in dfs_by_sheet.values())
     print(f"  Готово: {out_file} ({len(dfs_by_sheet)} листов, {total_rows} строк всего)")
-    return dfs_by_sheet
+    return dfs_by_sheet, missing
 
 
 def main():
@@ -569,10 +681,12 @@ def main():
             print(f"  готово: {len(df)} строк")
         except Exception as e:
             print(f"  ОШИБКА при обработке {d['name']} ({d['id']}): {e}")
-            failed.append(d["name"])
+            failed.append(d["id"])
 
     if not dfs_by_id:
         raise RuntimeError("Ни один дистрибьютор не обработан успешно -- файлы не созданы.")
+    failed_ids = set(failed)
+    need_prev = lambda dist_list: any(d["id"] in failed_ids for d in dist_list)
 
     # --- история цен (SQLite в приватном репозитории) ---
     # Любой сбой истории не должен ломать выпуск прайс-листов: ловим всё здесь.
@@ -584,6 +698,7 @@ def main():
     history_ts = run_started_dt.strftime("%Y-%m-%d %H:%M:%S")
     watch = None
     buyers_dfs = dict(dfs_by_id)  # для файла закупщиков: сюда добавятся колонки аналогов
+    flags_by_id = {}  # пометки "аномальная выгрузка цен" из истории
     try:
         import history
         watch = history.load_watchlist()
@@ -591,6 +706,9 @@ def main():
         history_path = history.sync_in(dfs_by_id, names_by_id, history_ts)
         if history_path:
             changes_df = history.recent_changes(history_path, names_by_id, history_ts, days=7, watch=watch)
+            for d, since in history.active_anomalies(history_path, history_ts).items():
+                flags_by_id[d] = ("anomaly", "ПРОВЕРИТЬ ЦЕНЫ: похоже на ошибочную выгрузку "
+                                             f"({since[8:10]}.{since[5:7]} {since[11:16]}), цены могут быть неверными")
             # аналоги: минимальная цена у других дистрибьюторов (ANALOGS_FOR -- имена через запятую)
             targets = {n.strip().lower() for n in os.environ.get("ANALOGS_FOR", "pulser").split(",") if n.strip()}
             for dist_id, name in names_by_id.items():
@@ -607,18 +725,25 @@ def main():
 
     print("--- Файл для закупщиков (полный) ---")
     buyers_entries = [(d["id"], d["name"]) for d in DISTRIBUTORS]
-    buyers_sheets = build_excel_file(
+    prev = (download_previous_file(BITRIX_FOLDER_ID_BUYERS, "Прайс-лист.xlsx", "prev_buyers.xlsx")
+            if need_prev(DISTRIBUTORS) else None)
+    buyers_sheets, missing_buyers = build_excel_file(
         "pricelist_buyers.xlsx", buyers_entries, buyers_dfs, run_started_dt,
-        include_summary=True, stats_by_id=stats_by_id, changes_df=changes_df
+        include_summary=True, stats_by_id=stats_by_id, changes_df=changes_df, previous_file=prev,
+        flags_by_id=flags_by_id
     )
     if buyers_sheets:
         upload_to_bitrix_disk("pricelist_buyers.xlsx", BITRIX_FOLDER_ID_BUYERS, "Прайс-лист.xlsx")
 
     print("--- Файл для отдела продаж (сокращённый) ---")
     managers_entries = [(d["id"], d["name"]) for d in DISTRIBUTORS_MANAGERS]
-    managers_sheets = build_excel_file(
+    prev = (download_previous_file(BITRIX_FOLDER_ID_MANAGERS, "Прайс-лист (для отдела продаж).xlsx",
+                                   "prev_managers.xlsx")
+            if need_prev(DISTRIBUTORS_MANAGERS) else None)
+    managers_sheets, missing_managers = build_excel_file(
         "pricelist_managers.xlsx", managers_entries, dfs_by_id, run_started_dt,
-        include_summary=False, exclude_columns=["Дата изм. стока"]
+        include_summary=False, exclude_columns=["Дата изм. стока"], previous_file=prev,
+        flags_by_id=flags_by_id
     )
     if managers_sheets:
         upload_to_bitrix_disk(
@@ -628,6 +753,8 @@ def main():
     # --- история: выгрузка базы обратно и сводка в Telegram ---
     if history_path:
         try:
+            history.notify_failures(history_path, names_by_id, history_ts, failed_ids, set(dfs_by_id))
+            history.notify_anomalies(names_by_id)
             history.send_urgent(history_path, names_by_id, history_ts, watch)
             history.send_digest(history_path, names_by_id, history_ts, watch)  # помечает отправленные события в базе
         except Exception as e:
@@ -639,9 +766,16 @@ def main():
             print(f"ВНИМАНИЕ: база истории не выгружена: {e}")
 
     if failed:
-        print(f"ВНИМАНИЕ: не удалось обработать {len(failed)} дистрибьютор(ов): {', '.join(failed)}")
-    if failed or history_failed:
-        raise SystemExit(1)  # файлы всё равно загружены (что успело собраться), но запуск помечается проблемным
+        print(f"ВНИМАНИЕ: не удалось получить данные: {', '.join(names_by_id[i] for i in failed)} "
+              f"-- в файлах оставлены их листы из прошлой версии (если были).")
+    missing = sorted(set(missing_buyers) | set(missing_managers))
+    if missing:
+        print(f"ВНИМАНИЕ: листов нет совсем (ни свежих данных, ни прошлой версии): {', '.join(missing)}")
+    # Запуск помечается ошибкой, только если чего-то не хватает в файлах или сломалась история.
+    # Сбой дистрибьютора, закрытый листом из прошлой версии, -- предупреждение, а не ошибка
+    # (о нём придёт сообщение в Telegram, а в "Сводке" будет видно, что данные устарели).
+    if missing or history_failed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
